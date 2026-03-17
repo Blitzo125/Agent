@@ -1,4 +1,7 @@
 import json
+import os
+import tempfile
+from datetime import date
 from config import MEMORY_FILE
 
 # ─── Memory helpers ───────────────────────────────────────────────────────────
@@ -6,14 +9,55 @@ from config import MEMORY_FILE
 def _load_memory() -> dict:
     try:
         with open(MEMORY_FILE) as f:
-            return json.load(f)
+            mem = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"topics_covered": [], "notes": {}, "progress": {}}
+        mem = {}
+    # Always fill defaults regardless of source — prevents KeyErrors on partial schemas
+    mem.setdefault("topics_covered", [])
+    mem.setdefault("notes", {})
+    mem.setdefault("progress", {})
+    mem["progress"].setdefault("lessons_done", [])
+    mem["progress"].setdefault("quiz_scores", {})
+    mem["progress"].setdefault("total_xp", 0)
+    mem.setdefault("session_log", [])
+    return mem
 
 
 def _save_memory(mem: dict):
-    with open(MEMORY_FILE, "w") as f:
+    """Atomic write — prevents corruption if process crashes mid-write."""
+    dir_ = os.path.dirname(MEMORY_FILE) or "."
+    with tempfile.NamedTemporaryFile("w", dir=dir_, delete=False, suffix=".tmp") as f:
         json.dump(mem, f, indent=2)
+        tmp = f.name
+    os.replace(tmp, MEMORY_FILE)  # atomic on POSIX
+
+
+def _log_session_event(event_type: str, data: dict):
+    """Append a timestamped event to the episodic session log (rolling 100)."""
+    mem = _load_memory()
+    log = mem.setdefault("session_log", [])
+    log.append({
+        "ts":   date.today().isoformat(),
+        "type": event_type,
+        "data": data,
+    })
+    mem["session_log"] = log[-100:]
+    _save_memory(mem)
+
+
+def _get_recent_session_summary() -> str:
+    """Return the last 5 session events formatted as bullet points."""
+    mem = _load_memory()
+    log = mem.get("session_log", [])
+    if not log:
+        return "No previous sessions recorded."
+    lines = []
+    for event in log[-5:]:
+        ts    = event.get("ts", "?")
+        etype = event.get("type", "?")
+        data  = event.get("data", {})
+        lines.append(f"- [{ts}] {etype}: {data}")
+    return "\n".join(lines)
 
 
 def _compute_level(lessons_done: int) -> str:
@@ -39,7 +83,15 @@ def save_note(topic: str, content: str) -> str:
         Confirmation message.
     """
     try:
+        # Input validation — prevent unbounded growth
+        topic   = topic[:200]
+        content = content[:5000]
+
         mem = _load_memory()
+
+        if len(mem["notes"]) >= 500 and topic not in mem["notes"]:
+            return "Note limit reached."
+
         mem["notes"][topic] = content
         if topic not in mem["topics_covered"]:
             mem["topics_covered"].append(topic)
@@ -98,13 +150,16 @@ def record_progress(topic: str, phase: str, score: int = 0) -> str:
         p.setdefault("lessons_done", [])
         p.setdefault("quiz_scores", {})
         p.setdefault("total_xp", 0)
+
         if phase == "lesson_done":
             if topic not in p["lessons_done"]:
                 p["lessons_done"].append(topic)
                 p["total_xp"] = p.get("total_xp", 0) + 10
         elif phase == "quiz_done":
+            # Delta-based XP — only reward improvement, never double-count
+            old_score = p["quiz_scores"].get(topic, 0)
             p["quiz_scores"][topic] = score
-            p["total_xp"] = p.get("total_xp", 0) + score * 5
+            p["total_xp"] = p.get("total_xp", 0) + max(0, score - old_score) * 5
             if topic not in p["lessons_done"]:
                 p["lessons_done"].append(topic)
 
@@ -114,6 +169,12 @@ def record_progress(topic: str, phase: str, score: int = 0) -> str:
         _save_memory(mem)
         done = len(p["lessons_done"])
         xp   = p.get("total_xp", 0)
-        return f"Progress saved — {topic} {phase}. Total lessons: {done}/10. XP: {xp}."
+        result = f"Progress saved — {topic} {phase}. Total lessons: {done}/10. XP: {xp}."
+
+        # Episodic log for quizzes
+        if phase == "quiz_done":
+            _log_session_event("quiz_taken", {"topic": topic, "score": score})
+
+        return result
     except Exception as e:
         return f"Could not record progress: {e}"

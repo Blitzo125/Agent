@@ -1,3 +1,4 @@
+import time
 from google import genai
 from google.genai import types
 from config import MAX_STEPS, MODEL_NAME
@@ -15,6 +16,14 @@ BUILTIN_TOOLS = [
     # the Gemini API rejects requests that mix the two. Omitted intentionally.
 ]
 
+# Retriable HTTP status codes / error substrings
+_RETRIABLE = ("429", "500", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "ServiceUnavailable")
+
+
+def _is_retriable_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return any(code in msg for code in _RETRIABLE)
+
 
 def agentic_loop(
     client:  genai.Client,
@@ -25,17 +34,31 @@ def agentic_loop(
     """
     Manual agentic loop — runs until Gemini returns a plain text response.
     Handles client-side custom tool calls; built-in tools run server-side automatically.
+    Retries up to 3 times with exponential backoff on 429/500/503 errors.
     """
     step = 0
 
     while step < MAX_STEPS:
         step += 1
 
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=history,
-            config=config,
-        )
+        # Retry loop — exponential backoff on transient API errors
+        response = None
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=MODEL_NAME,
+                    contents=history,
+                    config=config,
+                )
+                break
+            except Exception as e:
+                if attempt < 2 and _is_retriable_error(e):
+                    wait = 2 ** attempt
+                    if verbose:
+                        print(f"  [API error, retrying in {wait}s: {str(e)[:80]}]")
+                    time.sleep(wait)
+                else:
+                    raise
 
         if not response.candidates:
             reason = getattr(response, "prompt_feedback", "unknown reason")

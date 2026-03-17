@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pip show:*)",
+      "Bash(python3 -c \"from google.genai import types; import inspect; print\\(inspect.signature\\(types.GenerateContentConfig.__init__\\)\\)\" 2>/dev/null | head -5)",
+      "Bash(python3 -c \"from google.genai import types; cfg = types.GenerateContentConfig.__dataclass_fields__ if hasattr\\(types.GenerateContentConfig, '__dataclass_fields__'\\) else {}; print\\(list\\(cfg.keys\\(\\)\\)[:30]\\)\" 2>/dev/null)",
+      "Bash(python3 -c \"\nfrom google.genai import types\nimport pydantic\nfields = types.GenerateContentConfig.model_fields\nprint\\([k for k in fields.keys\\(\\)]\\)\n\" 2>/dev/null)",
+      "Bash(python3 -c \"\nfrom google.genai import types\nprint\\(dir\\(types.GenerateContentConfig\\)\\)\n\" 2>/dev/null | tr ',' '\\\\n' | grep -i schema)",
+      "Bash(python3 -c \"\nimport tenacity\nprint\\(dir\\(tenacity\\)\\)\n\" 2>/dev/null | tr ',' '\\\\n' | grep -E \"retry|stop|wait\")"
+    ]
+  }
+}

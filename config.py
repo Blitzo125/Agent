@@ -2,7 +2,9 @@ import os
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
-API_KEY     = os.environ.get("GEMINI_API_KEY", "AIzaSyAtU7HoJZE7TkoaiJgrHyVOmSSJL3NfR6s")
+API_KEY = os.environ.get("GEMINI_API_KEY")
+if not API_KEY:
+    raise ValueError("Set GEMINI_API_KEY environment variable.")
 MODEL_NAME  = "gemini-2.5-flash"
 MEMORY_FILE = os.path.join(os.path.dirname(__file__), "memory.json")
 MAX_STEPS   = 15   # max tool calls per agent turn
@@ -12,6 +14,7 @@ MAX_HISTORY = 40   # max Content objects in history
 VERBOSE                 = True
 REFLECTION_ENABLED      = True
 MAX_REFLECTION_ATTEMPTS = 3
+CRITIQUE_MODE           = True
 
 SYSTEM_PROMPT = """You are a Level 3 autonomous AI teaching agent. You plan, execute,
 reflect, and improve. Your job is to execute structured lesson plans and quizzes —

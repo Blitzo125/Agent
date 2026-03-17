@@ -1,11 +1,16 @@
+import json
 from google import genai
 from google.genai import types
 from datetime import date
 from config import (
     API_KEY, SYSTEM_PROMPT, VERBOSE, REFLECTION_ENABLED,
-    MAX_REFLECTION_ATTEMPTS, MAX_HISTORY, MODEL_NAME,
+    MAX_REFLECTION_ATTEMPTS, MAX_HISTORY, MODEL_NAME, CRITIQUE_MODE,
 )
-from memory import get_notes, _load_memory, _compute_level
+from memory import (
+    get_notes, save_note, record_progress,
+    _load_memory, _compute_level,
+    _log_session_event, _get_recent_session_summary,
+)
 from loop import agentic_loop, BUILTIN_TOOLS, CUSTOM_TOOLS
 
 # ─── Teaching agent ───────────────────────────────────────────────────────────
@@ -35,6 +40,36 @@ class TeachingAgent:
         self.text_config = types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             temperature=0.7,
+        )
+
+        # Critic agent — independent fact-checker with search, low temperature.
+        self.critic_config = types.GenerateContentConfig(
+            system_instruction=(
+                "You are an independent fact-checking critic. "
+                "You are reviewing someone else's work — you did NOT write it. "
+                "Your only job is to verify factual accuracy using google_search. "
+                "You have no loyalty to the response you are reviewing. "
+                "Be adversarial. Assume errors exist until search results prove otherwise."
+            ),
+            tools=BUILTIN_TOOLS,
+            temperature=0.2,
+        )
+
+        # Structured verdict extraction — no tools, enforced JSON output.
+        # Used as a second pass after the free-form critic search pass.
+        self._verdict_schema = {
+            "type": "OBJECT",
+            "properties": {
+                "verdict":     {"type": "STRING", "enum": ["APPROVED", "NEEDS_WORK"]},
+                "reasoning":   {"type": "STRING"},
+                "corrections": {"type": "ARRAY", "items": {"type": "STRING"}},
+            },
+            "required": ["verdict", "reasoning", "corrections"],
+        }
+        self.verdict_config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=self._verdict_schema,
+            temperature=0.0,
         )
 
         self.last_topic = ""
@@ -106,55 +141,155 @@ class TeachingAgent:
         """
         reflection_text = self._send_text_only(
             f"ORIGINAL REQUEST: {user_input}\n\n"
-            "REFLECTION INSTRUCTIONS: Critically evaluate your previous response. "
-            "Be honest and critical — not generous.\n"
-            "- If the response fully addresses the request: write COMPLETE on the first line, then briefly say why.\n"
-            "- If anything is missing or wrong: write INCOMPLETE on the first line, then list exactly "
-            "what is missing or needs improvement.\n"
+            "REFLECTION INSTRUCTIONS: You are a strict, skeptical reviewer. "
+            "Your job is to find gaps — assume the response is incomplete until proven otherwise.\n\n"
+            "Check each of these criteria against the previous response:\n"
+            "1. Does it fully answer every part of the request?\n"
+            "2. Are there missing details, shallow explanations, or skipped steps?\n"
+            "3. If code was expected, is it present, correct, and does it show expected output?\n"
+            "4. Is the depth appropriate — would a learner actually understand this?\n"
+            "5. Is anything factually questionable or unverified?\n\n"
+            "Only write COMPLETE if ALL five criteria pass with no reservations. "
+            "Otherwise write INCOMPLETE and list every specific gap found.\n"
             "Output only this evaluation — do not repeat or re-answer the original request."
         ).strip()
-        is_complete = reflection_text.upper().startswith("COMPLETE")
+
+        # Robust multi-check: handle any prefix text the model might add
+        upper = reflection_text.upper().strip()
+        first_line = upper.split("\n")[0]
+        is_complete = (
+            upper.startswith("COMPLETE") or
+            ("COMPLETE" in first_line and "INCOMPLETE" not in first_line)
+        )
         return is_complete, reflection_text
 
+    def _critique(self, original_request: str, previous_response: str) -> tuple[bool, str]:
+        """Phase 3 (critic mode) — verify factual claims using google_search.
+
+        Two-step approach:
+          1. Free-form critic pass with google_search (built-in tools + open text).
+          2. Structured extraction pass — no tools, response_schema enforces JSON verdict.
+        This is necessary because Gemini cannot combine response_schema with built-in tools
+        in a single request.
+
+        Uses a fresh throwaway history so self.history is never touched.
+        Returns (True, feedback) if approved, (False, feedback) if needs work —
+        same signature as _reflect() so _improve() is untouched.
+        """
+        if not previous_response:
+            return True, "APPROVED — nothing to critique."
+
+        prompt = (
+            f"ORIGINAL REQUEST:\n{original_request}\n\n"
+            f"RESPONSE TO REVIEW:\n{previous_response}\n\n"
+            "CRITIQUE INSTRUCTIONS:\n"
+            "1. Identify 2-4 specific factual claims in the response above.\n"
+            "2. For each claim, use google_search to verify against current sources.\n"
+            "3. After searching, write your full assessment: which claims are correct, "
+            "which are wrong or unverifiable, and cite specific sources.\n"
+            "Be thorough and adversarial — assume errors exist until proven otherwise."
+        )
+
+        critique_history = [
+            types.Content(role="user", parts=[types.Part(text=prompt)])
+        ]
+
+        if VERBOSE:
+            print("  [Critique: verifying claims with search...]")
+
+        critique_text = agentic_loop(
+            self.client, critique_history, self.critic_config, verbose=VERBOSE
+        ).strip()
+
+        # Step 2: Structured extraction — parse the free-form critique into a verdict object
+        extraction_prompt = (
+            "Below is a fact-check critique of a teaching response. "
+            "Extract the verdict as JSON.\n\n"
+            f"CRITIQUE:\n{critique_text}\n\n"
+            "Return verdict='APPROVED' if all claims checked out, "
+            "'NEEDS_WORK' if any claim was wrong or unverifiable. "
+            "List specific corrections needed (empty array if APPROVED)."
+        )
+
+        try:
+            extraction_response = self.client.models.generate_content(
+                model=MODEL_NAME,
+                contents=[types.Content(role="user", parts=[types.Part(text=extraction_prompt)])],
+                config=self.verdict_config,
+            )
+            verdict_obj  = json.loads(extraction_response.text)
+            is_approved  = verdict_obj.get("verdict") == "APPROVED"
+            reasoning    = verdict_obj.get("reasoning", "")
+            corrections  = verdict_obj.get("corrections", [])
+
+            if is_approved:
+                feedback = f"APPROVED — {reasoning}"
+            else:
+                corr_str = "\n".join(f"- {c}" for c in corrections) if corrections else reasoning
+                feedback = f"NEEDS_WORK — {reasoning}\n\nCorrections needed:\n{corr_str}"
+
+        except Exception:
+            # Fallback: use raw critique text with string-based verdict detection
+            upper       = critique_text.upper().strip()
+            first_line  = upper.split("\n")[0]
+            is_approved = (
+                upper.startswith("APPROVED") or
+                ("APPROVED" in first_line and "NEEDS_WORK" not in first_line)
+            )
+            feedback = critique_text
+
+        return is_approved, feedback
+
     def _improve(self, reflection: str) -> str:
-        """Phase 4 — produce an improved answer. Strips the INCOMPLETE prefix."""
+        """Phase 4 — produce an improved answer.
+
+        Strips the INCOMPLETE / NEEDS_WORK first-line prefix before sending,
+        so the model sees only the actionable gaps/corrections.
+        """
         lines = reflection.strip().split("\n", 1)
         gaps  = lines[1].strip() if len(lines) > 1 else reflection
         return self.send(
-            f"Your previous answer was incomplete. Here is what needs to be fixed:\n"
+            f"Your previous answer has issues that must be fixed:\n"
             f"{gaps}\n\n"
-            "Provide a complete improved answer that addresses everything in the "
-            "original request. Use google_search if needed.",
+            "Provide a complete, corrected answer that fully addresses the original "
+            "request and resolves every issue listed above. Use google_search if needed.",
             config=self.builtin_config,
         )
 
     def _write_lesson_memory(self, topic: str, today: str):
-        """Post-lesson memory pass — save notes and record progress.
+        """Post-lesson memory pass — save notes and record progress directly.
 
-        Runs as a separate custom_config call after teaching, because
-        built-in tools and custom function calling cannot be combined.
+        Synthesizes a summary from the model via text-only call, then calls
+        save_note() and record_progress() as Python functions directly.
+        This guarantees memory is saved — no risk of the model skipping tool calls.
         """
-        self.send(
-            f"You just delivered a lesson on '{topic}'. Now call both tools:\n"
-            f"1. save_note('{topic}_lesson_{today}', '<3-5 bullet points of the key concepts you taught>') \n"
-            f"2. record_progress('{topic}', 'lesson_done', 0)\n"
-            "Call both tools now.",
-            config=self.custom_config,
-            verbose=VERBOSE,
+        summary = self._send_text_only(
+            f"Summarize the lesson you just delivered on '{topic}' "
+            "as exactly 3-5 bullet points covering the key concepts. "
+            "Bullet points only — no intro, no outro."
         )
+        save_note(
+            f"{topic}_lesson_{today}",
+            summary or f"Lesson on {topic} delivered {today}.",
+        )
+        record_progress(topic, "lesson_done", 0)
+        _log_session_event("lesson_completed", {"topic": topic, "date": today})
 
     def run(self, user_input: str) -> str:
         """
         Level 3 agentic loop: Plan → Execute → Reflect → Improve (if needed).
         Used for all free-form questions and meta-commands (papers, roadmap).
 
-        Memory context is fetched directly in Python and injected into the
-        planning prompt, so no tool call is needed for get_notes.
+        Memory context (notes + recent episodic log) is fetched in Python and
+        injected into the planning prompt — no tool call needed for get_notes.
         """
-        # Pre-fetch memory context in Python — avoids needing get_notes as a
-        # tool call, which would conflict with the built-in tools in execute.
-        notes    = get_notes("overview")
-        enriched = f"User context from memory:\n{notes}\n\nRequest: {user_input}"
+        notes   = get_notes("overview")
+        recent  = _get_recent_session_summary()
+        enriched = (
+            f"Recent session history:\n{recent}\n\n"
+            f"User notes:\n{notes}\n\n"
+            f"Request: {user_input}"
+        )
 
         if VERBOSE:
             print("\n  [Phase 1: Planning...]")
@@ -171,21 +306,29 @@ class TeachingAgent:
             return "I was unable to complete this task. Please try rephrasing your request."
 
         if REFLECTION_ENABLED:
+            phase_label = "Critiquing" if CRITIQUE_MODE else "Reflecting"
             for attempt in range(MAX_REFLECTION_ATTEMPTS):
                 if VERBOSE:
-                    print(f"\n  [Phase 3: Reflecting (attempt {attempt + 1}/{MAX_REFLECTION_ATTEMPTS})...]")
-                is_complete, reflection = self._reflect(user_input)
+                    print(f"\n  [Phase 3: {phase_label} (attempt {attempt + 1}/{MAX_REFLECTION_ATTEMPTS})...]")
+                if CRITIQUE_MODE:
+                    is_approved, feedback = self._critique(user_input, answer)
+                else:
+                    is_approved, feedback = self._reflect(user_input)
 
-                if is_complete:
+                if is_approved:
                     if VERBOSE:
-                        print("  [Reflection: complete]\n")
+                        print(f"  [{phase_label}: approved]\n")
                     break
 
                 if VERBOSE:
-                    print("  [Reflection: incomplete — improving]\n")
-                improved = self._improve(reflection)
+                    print(f"  [{phase_label}: needs work — improving]\n")
+                improved = self._improve(feedback)
                 if improved:
                     answer = improved
+                    _log_session_event("improvement_made", {
+                        "request": user_input[:80],
+                        "attempt": attempt + 1,
+                    })
 
         return answer
 
@@ -195,9 +338,9 @@ class TeachingAgent:
         """
         Deliver a structured lesson.
 
-        Memory context is injected into the task prompt directly (no get_notes
-        tool call needed). After execution, a separate custom_config pass saves
-        the lesson notes and records progress.
+        Memory context (notes + recent episodic log) is injected into the task
+        prompt directly. After execution, _write_lesson_memory() saves notes and
+        records progress via direct Python calls (not model tool calls).
         """
         mem    = _load_memory()
         p      = mem.get("progress", {})
@@ -206,8 +349,8 @@ class TeachingAgent:
         level  = _compute_level(len(done))
         today  = date.today().isoformat()
 
-        # Fetch notes directly — no tool call needed here
         notes        = get_notes("overview")
+        recent       = _get_recent_session_summary()
         already_done = "Already completed" if topic in done else "Not yet covered"
         score_note   = f"Last quiz score: {scores.get(topic, 'not taken')}/3" if topic in scores else ""
 
@@ -219,6 +362,9 @@ User profile:
   Lessons completed: {', '.join(done) or 'none'}
   This topic: {already_done}. {score_note}
   Date: {today}
+
+Recent session history:
+{recent}
 
 User's existing knowledge (from memory):
 {notes}
@@ -246,31 +392,41 @@ Steps:
         if not answer:
             return "I was unable to complete the lesson. Please try again."
 
-        # Post-execution: save notes and record progress via custom tools pass
-        if VERBOSE:
-            print("\n  [Saving lesson to memory...]")
-        self._write_lesson_memory(topic, today)
-
-        # Phase 3 & 4: Reflect and improve if needed
+        # Phase 3 & 4: Critique/reflect and improve if needed
         if REFLECTION_ENABLED:
+            lesson_spec = (
+                f"Deliver a complete structured lesson on: {topic} — "
+                "including hook, concept, how it works, a code example, and a real-world application."
+            )
+            phase_label = "Critiquing" if CRITIQUE_MODE else "Reflecting"
             for attempt in range(MAX_REFLECTION_ATTEMPTS):
                 if VERBOSE:
-                    print(f"\n  [Phase 3: Reflecting on lesson (attempt {attempt + 1}/{MAX_REFLECTION_ATTEMPTS})...]")
-                is_complete, reflection = self._reflect(
-                    f"Deliver a complete structured lesson on: {topic} — "
-                    "including hook, concept, how it works, a code example, and a real-world application."
-                )
+                    print(f"\n  [Phase 3: {phase_label} lesson (attempt {attempt + 1}/{MAX_REFLECTION_ATTEMPTS})...]")
+                if CRITIQUE_MODE:
+                    is_approved, feedback = self._critique(lesson_spec, answer)
+                else:
+                    is_approved, feedback = self._reflect(lesson_spec)
 
-                if is_complete:
+                if is_approved:
                     if VERBOSE:
-                        print("  [Reflection: lesson complete]\n")
+                        print(f"  [{phase_label}: approved]\n")
                     break
 
                 if VERBOSE:
-                    print("  [Reflection: lesson incomplete — improving]\n")
-                improved = self._improve(reflection)
+                    print(f"  [{phase_label}: needs work — improving]\n")
+                improved = self._improve(feedback)
                 if improved:
                     answer = improved
+                    _log_session_event("improvement_made", {
+                        "topic":   topic,
+                        "attempt": attempt + 1,
+                    })
+
+        # Post-lesson: save notes and record progress via direct Python calls.
+        # Runs after critique+improve so memory captures the final, corrected lesson.
+        if VERBOSE:
+            print("\n  [Saving lesson to memory...]")
+        self._write_lesson_memory(topic, today)
 
         return answer
 
