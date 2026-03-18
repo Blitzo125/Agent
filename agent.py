@@ -1,84 +1,73 @@
+"""TeachingAgent — autonomous router-based agent.
+
+The model decides what action to take at each step via structured JSON output.
+No hardcoded phase sequence: the model plans, searches, reflects, and responds
+on its own terms.
+"""
+
 import json
 from google import genai
 from google.genai import types
-from datetime import date
 from config import (
-    API_KEY, SYSTEM_PROMPT, VERBOSE, REFLECTION_ENABLED,
-    MAX_REFLECTION_ATTEMPTS, MAX_HISTORY, MODEL_NAME, CRITIQUE_MODE,
+    API_KEY, SYSTEM_PROMPT, VERBOSE, MODEL_NAME,
+    MAX_HISTORY, MAX_AUTONOMOUS_STEPS,
+    ROUTER_SCHEMA, ROUTER_PROMPT,
 )
 from memory import (
-    get_notes, save_note, record_progress,
     _load_memory, _compute_level,
-    _log_session_event, _get_recent_session_summary,
+    _get_recent_session_summary, _log_session_event,
+    invalidate_cache,
 )
-from loop import agentic_loop, BUILTIN_TOOLS, CUSTOM_TOOLS
+from tools.get_notes import get_notes
+from tools.save_note import save_note
+from tools.record_progress import record_progress
+from tools.run_python import run_python
+from tools.list_topics import list_topics
+from tools import CUSTOM_TOOLS
+from loop import agentic_loop, BUILTIN_TOOLS
+from skills import SKILLS
 
-# ─── Teaching agent ───────────────────────────────────────────────────────────
+_TRACE_WINDOW = 8
+_TRACE_PREVIEW_LEN = 300
+
 
 class TeachingAgent:
     def __init__(self):
         self.client = genai.Client(api_key=API_KEY)
 
-        # Built-in tools only (google_search, url_context).
-        # Used for research, teaching, and improvement phases.
         self.builtin_config = types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             tools=BUILTIN_TOOLS,
             temperature=0.7,
         )
 
-        # Custom tools only (save_note, get_notes, record_progress).
-        # Used for memory operations and quiz interactions.
-        # Cannot be combined with built-in tools in the same request.
         self.custom_config = types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             tools=CUSTOM_TOOLS,
             temperature=0.7,
         )
 
-        # No tools — pure reasoning for planning and reflection phases.
         self.text_config = types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             temperature=0.7,
         )
 
-        # Critic agent — independent fact-checker with search, low temperature.
-        self.critic_config = types.GenerateContentConfig(
-            system_instruction=(
-                "You are an independent fact-checking critic. "
-                "You are reviewing someone else's work — you did NOT write it. "
-                "Your only job is to verify factual accuracy using google_search. "
-                "You have no loyalty to the response you are reviewing. "
-                "Be adversarial. Assume errors exist until search results prove otherwise."
-            ),
-            tools=BUILTIN_TOOLS,
-            temperature=0.2,
-        )
-
-        # Structured verdict extraction — no tools, enforced JSON output.
-        # Used as a second pass after the free-form critic search pass.
-        self._verdict_schema = {
-            "type": "OBJECT",
-            "properties": {
-                "verdict":     {"type": "STRING", "enum": ["APPROVED", "NEEDS_WORK"]},
-                "reasoning":   {"type": "STRING"},
-                "corrections": {"type": "ARRAY", "items": {"type": "STRING"}},
-            },
-            "required": ["verdict", "reasoning", "corrections"],
-        }
-        self.verdict_config = types.GenerateContentConfig(
+        self.router_config = types.GenerateContentConfig(
+            system_instruction=ROUTER_PROMPT,
             response_mime_type="application/json",
-            response_schema=self._verdict_schema,
+            response_schema=ROUTER_SCHEMA,
             temperature=0.0,
         )
 
         self.last_topic = ""
         self.in_quiz    = False
+        self._lesson_skill = SKILLS.get("lesson")
+        self._quiz_skill   = SKILLS.get("quiz")
         self.reset()
 
-    # ── Core send methods ─────────────────────────────────────────────────────
+    # ── Utility methods ───────────────────────────────────────────────────────
 
-    def send(self, message: str, config: types.GenerateContentConfig = None, verbose: bool = True) -> str:
+    def send(self, message: str, config=None, verbose: bool = True) -> str:
         """Send a message through the agentic loop with the given config."""
         if config is None:
             config = self.builtin_config
@@ -89,11 +78,7 @@ class TeachingAgent:
         return agentic_loop(self.client, self.history, config, verbose)
 
     def _send_text_only(self, message: str) -> str:
-        """Send a message expecting only a text response (no tool calls).
-
-        Used for planning and reflection — phases where the model should reason,
-        not act. Appends to the same history so context is preserved.
-        """
+        """Send a message expecting only a text response (no tool calls)."""
         self._trim_history()
         self.history.append(
             types.Content(role="user", parts=[types.Part(text=message)])
@@ -109,350 +94,195 @@ class TeachingAgent:
         self.history.append(model_turn)
         return response.text or ""
 
-    # ── Level 3 phases ────────────────────────────────────────────────────────
+    # ── Router ────────────────────────────────────────────────────────────────
 
-    def _create_plan(self, user_input: str) -> str:
-        """Phase 1 — write a numbered plan before acting. Text-only, no tools."""
-        return self._send_text_only(
-            f"TASK: {user_input}\n\n"
-            "PLANNING INSTRUCTIONS: Write a clear numbered step-by-step plan to complete "
-            "this task. For each step, state exactly what you will do and which tool "
-            "(if any) you will use. Be specific. Output the plan only — do not execute it yet."
-        )
-
-    def _execute(self) -> str:
-        """Phase 2 — execute the plan using built-in tools (google_search, url_context)."""
-        return self.send(
-            "Now execute your plan step by step. "
-            "Use google_search and url_context as needed for each step. "
-            "When all steps are complete, provide your final answer.",
-            config=self.builtin_config,
-        )
-
-    def _reflect(self, user_input: str) -> tuple[bool, str]:
-        """Phase 3 — evaluate whether the previous response fully addressed the request.
-
-        Text-only: reflection is pure reasoning, no tools needed.
-        Does NOT duplicate the answer — it is already in history.
-
-        Returns:
-            (True, reflection_text)  if the answer is complete
-            (False, reflection_text) if the answer needs improvement
-        """
-        reflection_text = self._send_text_only(
-            f"ORIGINAL REQUEST: {user_input}\n\n"
-            "REFLECTION INSTRUCTIONS: You are a strict, skeptical reviewer. "
-            "Your job is to find gaps — assume the response is incomplete until proven otherwise.\n\n"
-            "Check each of these criteria against the previous response:\n"
-            "1. Does it fully answer every part of the request?\n"
-            "2. Are there missing details, shallow explanations, or skipped steps?\n"
-            "3. If code was expected, is it present, correct, and does it show expected output?\n"
-            "4. Is the depth appropriate — would a learner actually understand this?\n"
-            "5. Is anything factually questionable or unverified?\n\n"
-            "Only write COMPLETE if ALL five criteria pass with no reservations. "
-            "Otherwise write INCOMPLETE and list every specific gap found.\n"
-            "Output only this evaluation — do not repeat or re-answer the original request."
-        ).strip()
-
-        # Robust multi-check: handle any prefix text the model might add
-        upper = reflection_text.upper().strip()
-        first_line = upper.split("\n")[0]
-        is_complete = (
-            upper.startswith("COMPLETE") or
-            ("COMPLETE" in first_line and "INCOMPLETE" not in first_line)
-        )
-        return is_complete, reflection_text
-
-    def _critique(self, original_request: str, previous_response: str) -> tuple[bool, str]:
-        """Phase 3 (critic mode) — verify factual claims using google_search.
-
-        Two-step approach:
-          1. Free-form critic pass with google_search (built-in tools + open text).
-          2. Structured extraction pass — no tools, response_schema enforces JSON verdict.
-        This is necessary because Gemini cannot combine response_schema with built-in tools
-        in a single request.
-
-        Uses a fresh throwaway history so self.history is never touched.
-        Returns (True, feedback) if approved, (False, feedback) if needs work —
-        same signature as _reflect() so _improve() is untouched.
-        """
-        if not previous_response:
-            return True, "APPROVED — nothing to critique."
-
-        prompt = (
-            f"ORIGINAL REQUEST:\n{original_request}\n\n"
-            f"RESPONSE TO REVIEW:\n{previous_response}\n\n"
-            "CRITIQUE INSTRUCTIONS:\n"
-            "1. Identify 2-4 specific factual claims in the response above.\n"
-            "2. For each claim, use google_search to verify against current sources.\n"
-            "3. After searching, write your full assessment: which claims are correct, "
-            "which are wrong or unverifiable, and cite specific sources.\n"
-            "Be thorough and adversarial — assume errors exist until proven otherwise."
-        )
-
-        critique_history = [
-            types.Content(role="user", parts=[types.Part(text=prompt)])
+    def _route(self, trace: list[dict]) -> dict:
+        """Call the router model with the execution trace, return JSON decision."""
+        trace_text = self._format_trace(trace)
+        contents = [
+            types.Content(role="user", parts=[types.Part(text=trace_text)])
         ]
 
-        if VERBOSE:
-            print("  [Critique: verifying claims with search...]")
-
-        critique_text = agentic_loop(
-            self.client, critique_history, self.critic_config, verbose=VERBOSE
-        ).strip()
-
-        # Step 2: Structured extraction — parse the free-form critique into a verdict object
-        extraction_prompt = (
-            "Below is a fact-check critique of a teaching response. "
-            "Extract the verdict as JSON.\n\n"
-            f"CRITIQUE:\n{critique_text}\n\n"
-            "Return verdict='APPROVED' if all claims checked out, "
-            "'NEEDS_WORK' if any claim was wrong or unverifiable. "
-            "List specific corrections needed (empty array if APPROVED)."
+        response = self.client.models.generate_content(
+            model=MODEL_NAME,
+            contents=contents,
+            config=self.router_config,
         )
+
+        if not response.candidates:
+            return {"reasoning": "No response", "action": "respond", "message": "I couldn't process that. Please try again."}
 
         try:
-            extraction_response = self.client.models.generate_content(
-                model=MODEL_NAME,
-                contents=[types.Content(role="user", parts=[types.Part(text=extraction_prompt)])],
-                config=self.verdict_config,
-            )
-            verdict_obj  = json.loads(extraction_response.text)
-            is_approved  = verdict_obj.get("verdict") == "APPROVED"
-            reasoning    = verdict_obj.get("reasoning", "")
-            corrections  = verdict_obj.get("corrections", [])
+            return json.loads(response.text)
+        except (json.JSONDecodeError, TypeError):
+            return {"reasoning": "Parse error", "action": "respond", "message": response.text or ""}
 
-            if is_approved:
-                feedback = f"APPROVED — {reasoning}"
-            else:
-                corr_str = "\n".join(f"- {c}" for c in corrections) if corrections else reasoning
-                feedback = f"NEEDS_WORK — {reasoning}\n\nCorrections needed:\n{corr_str}"
+    def _format_trace(self, trace: list[dict]) -> str:
+        """Format the most recent trace entries for the router's context."""
+        if not trace:
+            return "No actions taken yet."
 
-        except Exception:
-            # Fallback: use raw critique text with string-based verdict detection
-            upper       = critique_text.upper().strip()
-            first_line  = upper.split("\n")[0]
-            is_approved = (
-                upper.startswith("APPROVED") or
-                ("APPROVED" in first_line and "NEEDS_WORK" not in first_line)
-            )
-            feedback = critique_text
+        window = trace[-_TRACE_WINDOW:] if len(trace) > _TRACE_WINDOW else trace
+        skipped = len(trace) - len(window)
 
-        return is_approved, feedback
+        lines = []
+        if skipped:
+            lines.append(f"[{skipped} earlier steps omitted]")
+        for i, entry in enumerate(window, skipped + 1):
+            action = entry.get("action", "?")
+            result = entry.get("result", "")
+            if len(result) > _TRACE_PREVIEW_LEN:
+                result = result[:_TRACE_PREVIEW_LEN] + "..."
+            lines.append(f"Step {i} [{action}]: {result}")
 
-    def _improve(self, reflection: str) -> str:
-        """Phase 4 — produce an improved answer.
+        return "\n\n".join(lines)
 
-        Strips the INCOMPLETE / NEEDS_WORK first-line prefix before sending,
-        so the model sees only the actionable gaps/corrections.
-        """
-        lines = reflection.strip().split("\n", 1)
-        gaps  = lines[1].strip() if len(lines) > 1 else reflection
-        return self.send(
-            f"Your previous answer has issues that must be fixed:\n"
-            f"{gaps}\n\n"
-            "Provide a complete, corrected answer that fully addresses the original "
-            "request and resolves every issue listed above. Use google_search if needed.",
-            config=self.builtin_config,
+    # ── Action executors ──────────────────────────────────────────────────────
+
+    def _search(self, query: str) -> str:
+        """Execute a web search via google_search in a throwaway context."""
+        search_history = [
+            types.Content(role="user", parts=[types.Part(
+                text=f"Search for: {query}\n\nReturn a concise summary of the most relevant results with sources."
+            )])
+        ]
+        return agentic_loop(self.client, search_history, self.builtin_config, verbose=VERBOSE)
+
+    def _read_url(self, url: str) -> str:
+        """Read a URL via url_context in a throwaway context."""
+        url_history = [
+            types.Content(role="user", parts=[types.Part(
+                text=f"Read and summarize the content at: {url}"
+            )])
+        ]
+        return agentic_loop(self.client, url_history, self.builtin_config, verbose=VERBOSE)
+
+    def _reflect(self, criteria: str) -> str:
+        """Self-evaluate the current work in the conversation history."""
+        return self._send_text_only(
+            f"REFLECTION TASK: {criteria}\n\n"
+            "Evaluate the work done so far against the criteria above. "
+            "Be strict and skeptical. Identify specific gaps, errors, or "
+            "areas that need improvement. If everything is solid, say so.\n"
+            "Output only your evaluation."
         )
 
-    def _write_lesson_memory(self, topic: str, today: str):
-        """Post-lesson memory pass — save notes and record progress directly.
+    def _execute_teach(self, topic: str) -> str:
+        """Load the lesson template and execute it with search tools."""
+        if not self._lesson_skill:
+            return f"Lesson skill not found for topic: {topic}"
 
-        Synthesizes a summary from the model via text-only call, then calls
-        save_note() and record_progress() as Python functions directly.
-        This guarantees memory is saved — no risk of the model skipping tool calls.
-        """
-        summary = self._send_text_only(
-            f"Summarize the lesson you just delivered on '{topic}' "
-            "as exactly 3-5 bullet points covering the key concepts. "
-            "Bullet points only — no intro, no outro."
-        )
-        save_note(
-            f"{topic}_lesson_{today}",
-            summary or f"Lesson on {topic} delivered {today}.",
-        )
-        record_progress(topic, "lesson_done", 0)
-        _log_session_event("lesson_completed", {"topic": topic, "date": today})
+        prompt = self._lesson_skill.build_prompt(topic)
+        self.last_topic = topic
+        self.in_quiz = False
+
+        teach_history = [
+            types.Content(role="user", parts=[types.Part(text=prompt)])
+        ]
+        return agentic_loop(self.client, teach_history, self.builtin_config, verbose=VERBOSE)
+
+    def _execute_quiz(self, topic: str) -> str:
+        """Load the quiz template and start interactive quiz mode."""
+        if not self._quiz_skill:
+            return f"Quiz skill not found for topic: {topic}"
+
+        prompt = self._quiz_skill.build_prompt(topic)
+        self.last_topic = topic
+        self.in_quiz = True
+
+        return self.send(prompt, config=self.custom_config)
+
+    # ── Autonomous loop ───────────────────────────────────────────────────────
 
     def run(self, user_input: str) -> str:
-        """
-        Level 3 agentic loop: Plan → Execute → Reflect → Improve (if needed).
-        Used for all free-form questions and meta-commands (papers, roadmap).
+        """Autonomous decision loop: the model decides every action."""
+        invalidate_cache()
 
-        Memory context (notes + recent episodic log) is fetched in Python and
-        injected into the planning prompt — no tool call needed for get_notes.
-        """
-        notes   = get_notes("overview")
-        recent  = _get_recent_session_summary()
-        enriched = (
-            f"Recent session history:\n{recent}\n\n"
-            f"User notes:\n{notes}\n\n"
-            f"Request: {user_input}"
+        mem   = _load_memory()
+        p     = mem.get("progress", {})
+        done  = p.get("lessons_done", [])
+        level = _compute_level(len(done))
+        xp    = p.get("total_xp", 0)
+
+        initial_context = (
+            f"USER REQUEST: {user_input}\n\n"
+            f"USER LEVEL: {level} | Lessons: {len(done)}/10 | XP: {xp}\n"
+            "Use check_notes or list_topics actions if you need more detail.\n\n"
+            "Decide what to do first."
         )
 
-        if VERBOSE:
-            print("\n  [Phase 1: Planning...]")
-        plan = self._create_plan(enriched)
-        if plan and VERBOSE:
-            preview = plan[:300].replace("\n", "\n  ")
-            print(f"\n  Plan:\n  {preview}{'...' if len(plan) > 300 else ''}\n")
+        trace: list[dict] = [{"action": "context", "result": initial_context}]
+        plan_steps: list[dict] = []
+        final_answer = ""
+        last_substantive = ""
 
-        if VERBOSE:
-            print("  [Phase 2: Executing...]")
-        answer = self._execute()
+        for step in range(MAX_AUTONOMOUS_STEPS):
+            decision = self._route(trace)
 
-        if not answer:
-            return "I was unable to complete this task. Please try rephrasing your request."
+            action    = decision.get("action", "respond")
+            reasoning = decision.get("reasoning", "")
 
-        if REFLECTION_ENABLED:
-            phase_label = "Critiquing" if CRITIQUE_MODE else "Reflecting"
-            for attempt in range(MAX_REFLECTION_ATTEMPTS):
+            if VERBOSE:
+                preview = reasoning[:120] + ("..." if len(reasoning) > 120 else "")
+                print(f"\n  [Step {step + 1}] {action}: {preview}")
+
+            if action == "respond":
+                final_answer = decision.get("message", "")
                 if VERBOSE:
-                    print(f"\n  [Phase 3: {phase_label} (attempt {attempt + 1}/{MAX_REFLECTION_ATTEMPTS})...]")
-                if CRITIQUE_MODE:
-                    is_approved, feedback = self._critique(user_input, answer)
-                else:
-                    is_approved, feedback = self._reflect(user_input)
+                    print("  [Done — delivering response]\n")
+                break
 
-                if is_approved:
-                    if VERBOSE:
-                        print(f"  [{phase_label}: approved]\n")
-                    break
+            result = self._dispatch(action, decision, plan_steps)
 
-                if VERBOSE:
-                    print(f"  [{phase_label}: needs work — improving]\n")
-                improved = self._improve(feedback)
-                if improved:
-                    answer = improved
-                    _log_session_event("improvement_made", {
-                        "request": user_input[:80],
-                        "attempt": attempt + 1,
-                    })
+            if action in ("teach", "search", "read_url"):
+                last_substantive = result
 
-        return answer
+            trace.append({
+                "action": action,
+                "params": {k: v for k, v in decision.items() if k not in ("reasoning", "action") and v},
+                "result": result,
+            })
 
-    # ── Lesson ────────────────────────────────────────────────────────────────
+            if action == "plan" and decision.get("plan_steps"):
+                plan_steps = [{"step": s, "done": False} for s in decision["plan_steps"]]
+                plan_state = "\n".join(
+                    f"  {'[x]' if ps['done'] else '[ ]'} {ps['step']}"
+                    for ps in plan_steps
+                )
+                trace[-1]["result"] = f"Plan created:\n{plan_state}"
 
-    def teach(self, topic: str) -> str:
-        """
-        Deliver a structured lesson.
+            if action == "quiz":
+                return result
 
-        Memory context (notes + recent episodic log) is injected into the task
-        prompt directly. After execution, _write_lesson_memory() saves notes and
-        records progress via direct Python calls (not model tool calls).
-        """
-        mem    = _load_memory()
-        p      = mem.get("progress", {})
-        done   = p.get("lessons_done", [])
-        scores = p.get("quiz_scores", {})
-        level  = _compute_level(len(done))
-        today  = date.today().isoformat()
+        else:
+            if not final_answer:
+                final_answer = last_substantive or "I reached my step limit before finishing. Please try again or simplify your request."
 
-        notes        = get_notes("overview")
-        recent       = _get_recent_session_summary()
-        already_done = "Already completed" if topic in done else "Not yet covered"
-        score_note   = f"Last quiz score: {scores.get(topic, 'not taken')}/3" if topic in scores else ""
-
-        task = f"""
-TEACHING TASK — execute these steps in order for topic: "{topic}"
-
-User profile:
-  Level: {level}
-  Lessons completed: {', '.join(done) or 'none'}
-  This topic: {already_done}. {score_note}
-  Date: {today}
-
-Recent session history:
-{recent}
-
-User's existing knowledge (from memory):
-{notes}
-
-Steps:
-1. Use google_search to find 1-2 current sources on "{topic} 2024 2025".
-2. (Optional) If you find a key paper or doc URL, use url_context to read it.
-3. Deliver a complete, structured lesson:
-     - Hook — one surprising fact or analogy to make it memorable
-     - Concept — what it is and why it exists
-     - How it works — technical depth, internals, step by step
-     - Code example — write clean, correct code with expected output shown
-     - One real-world application
-4. End your response with exactly this line:
-   "Lesson complete  Type 'quiz' to test yourself, or ask me anything."
-"""
-        self.last_topic = topic
-        self.in_quiz    = False
-
-        # Phase 2: Execute with built-in tools (search, url)
-        if VERBOSE:
-            print("\n  [Phase 2: Executing lesson...]")
-        answer = self.send(task, config=self.builtin_config)
-
-        if not answer:
-            return "I was unable to complete the lesson. Please try again."
-
-        # Phase 3 & 4: Critique/reflect and improve if needed
-        if REFLECTION_ENABLED:
-            lesson_spec = (
-                f"Deliver a complete structured lesson on: {topic} — "
-                "including hook, concept, how it works, a code example, and a real-world application."
-            )
-            phase_label = "Critiquing" if CRITIQUE_MODE else "Reflecting"
-            for attempt in range(MAX_REFLECTION_ATTEMPTS):
-                if VERBOSE:
-                    print(f"\n  [Phase 3: {phase_label} lesson (attempt {attempt + 1}/{MAX_REFLECTION_ATTEMPTS})...]")
-                if CRITIQUE_MODE:
-                    is_approved, feedback = self._critique(lesson_spec, answer)
-                else:
-                    is_approved, feedback = self._reflect(lesson_spec)
-
-                if is_approved:
-                    if VERBOSE:
-                        print(f"  [{phase_label}: approved]\n")
-                    break
-
-                if VERBOSE:
-                    print(f"  [{phase_label}: needs work — improving]\n")
-                improved = self._improve(feedback)
-                if improved:
-                    answer = improved
-                    _log_session_event("improvement_made", {
-                        "topic":   topic,
-                        "attempt": attempt + 1,
-                    })
-
-        # Post-lesson: save notes and record progress via direct Python calls.
-        # Runs after critique+improve so memory captures the final, corrected lesson.
-        if VERBOSE:
-            print("\n  [Saving lesson to memory...]")
-        self._write_lesson_memory(topic, today)
-
-        return answer
-
-    # ── Quiz ──────────────────────────────────────────────────────────────────
-
-    def start_quiz(self, topic: str) -> str:
-        """Begin a 3-question quiz. Uses custom_config so record_progress works."""
-        self.in_quiz    = True
-        self.last_topic = topic
-        return self.send(
-            f"Start a 3-question quiz on {topic}. "
-            "Ask question 1 now. Wait for my answer before asking question 2. "
-            "After all 3 answers: give a final score, then call "
-            f"record_progress('{topic}', 'quiz_done', <score 0-3>).",
-            config=self.custom_config,
+        self.history.append(
+            types.Content(role="user", parts=[types.Part(text=user_input)])
         )
+        self.history.append(
+            types.Content(role="model", parts=[types.Part(text=final_answer)])
+        )
+
+        return final_answer
+
+    _ACTION_MAP: dict = {}
+
+    def _dispatch(self, action: str, decision: dict, plan_steps: list[dict]) -> str:
+        """Execute a single action and return the result string."""
+        try:
+            handler = self._ACTION_MAP.get(action)
+            if handler:
+                return handler(self, decision)
+            return f"Unknown action: {action}"
+        except Exception as e:
+            return f"Action '{action}' failed: {e}"
 
     # ── History management ────────────────────────────────────────────────────
 
     def _trim_history(self):
-        """
-        Keep history under MAX_HISTORY Content objects.
-        Trims only at a clean user-text boundary to avoid splitting a
-        tool-call/tool-result pair mid-flight.
-        Falls back to a hard trim at the midpoint if no boundary is found.
-        """
+        """Keep history under MAX_HISTORY Content objects."""
         if len(self.history) <= MAX_HISTORY:
             return
 
@@ -463,10 +293,69 @@ Steps:
                 self.history = self.history[i:]
                 return
 
-        # Fallback: no clean boundary found — hard-trim to the most recent half
         self.history = self.history[len(self.history) // 2:]
 
     def reset(self):
         """Clear conversation history. Saved notes and progress are kept."""
         self.history: list = []
-        self.in_quiz       = False
+        self.in_quiz = False
+
+
+# ── Dispatch handlers (outside class to avoid method call overhead) ───────
+
+def _do_plan(agent, decision):
+    return "Plan registered. Decide which step to execute next."
+
+def _do_search(agent, decision):
+    query = decision.get("query", "")
+    return "No search query provided." if not query else agent._search(query)
+
+def _do_read_url(agent, decision):
+    url = decision.get("query", "")
+    return "No URL provided." if not url else agent._read_url(url)
+
+def _do_execute_code(agent, decision):
+    code = decision.get("code", "")
+    return "No code provided." if not code else run_python(code)
+
+def _do_check_notes(agent, decision):
+    return get_notes(decision.get("query", "overview"))
+
+def _do_save_note(agent, decision):
+    content = decision.get("content", "")
+    return "No content to save." if not content else save_note(decision.get("topic", "misc"), content)
+
+def _do_record_progress(agent, decision):
+    topic = decision.get("topic", "")
+    if not topic:
+        return "No topic provided for progress."
+    phase = decision.get("phase", "lesson_done")
+    score = decision.get("score", 0)
+    result = record_progress(topic, phase, int(score))
+    if phase == "lesson_done":
+        _log_session_event("lesson_completed", {"topic": topic})
+    return result
+
+def _do_reflect(agent, decision):
+    return agent._reflect(decision.get("query", "Evaluate the quality of the previous work."))
+
+def _do_teach(agent, decision):
+    topic = decision.get("topic", "")
+    return "No topic provided for teaching." if not topic else agent._execute_teach(topic)
+
+def _do_quiz(agent, decision):
+    topic = decision.get("topic", "")
+    return "No topic provided for quiz." if not topic else agent._execute_quiz(topic)
+
+TeachingAgent._ACTION_MAP = {
+    "plan":            _do_plan,
+    "search":          _do_search,
+    "read_url":        _do_read_url,
+    "execute_code":    _do_execute_code,
+    "check_notes":     _do_check_notes,
+    "save_note":       _do_save_note,
+    "record_progress": _do_record_progress,
+    "reflect":         _do_reflect,
+    "teach":           _do_teach,
+    "quiz":            _do_quiz,
+}

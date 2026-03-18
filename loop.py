@@ -1,22 +1,20 @@
+"""Agentic loop — runs until Gemini returns a plain text response.
+
+Handles client-side custom tool calls (from tools/ folder);
+built-in Gemini tools run server-side automatically.
+"""
+
 import time
 from google import genai
 from google.genai import types
 from config import MAX_STEPS, MODEL_NAME
-from memory import save_note, get_notes, record_progress
-
-# ─── Agentic loop ─────────────────────────────────────────────────────────────
-
-CUSTOM_TOOLS = [save_note, get_notes, record_progress]
-TOOLS_MAP    = {fn.__name__: fn for fn in CUSTOM_TOOLS}
+from tools import CUSTOM_TOOLS, TOOLS_MAP
 
 BUILTIN_TOOLS = [
     types.Tool(google_search=types.GoogleSearch()),
     types.Tool(url_context=types.UrlContext()),
-    # NOTE: code_execution cannot be combined with custom function calling —
-    # the Gemini API rejects requests that mix the two. Omitted intentionally.
 ]
 
-# Retriable HTTP status codes / error substrings
 _RETRIABLE = ("429", "500", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "ServiceUnavailable")
 
 
@@ -33,7 +31,6 @@ def agentic_loop(
 ) -> str:
     """
     Manual agentic loop — runs until Gemini returns a plain text response.
-    Handles client-side custom tool calls; built-in tools run server-side automatically.
     Retries up to 3 times with exponential backoff on 429/500/503 errors.
     """
     step = 0
@@ -41,7 +38,6 @@ def agentic_loop(
     while step < MAX_STEPS:
         step += 1
 
-        # Retry loop — exponential backoff on transient API errors
         response = None
         for attempt in range(3):
             try:
@@ -60,7 +56,7 @@ def agentic_loop(
                 else:
                     raise
 
-        if not response.candidates:
+        if response is None or not response.candidates:
             reason = getattr(response, "prompt_feedback", "unknown reason")
             return f"No response from model ({reason}). Try rephrasing."
 
@@ -69,7 +65,6 @@ def agentic_loop(
 
         fn_calls = [p.function_call for p in model_turn.parts if p.function_call is not None]
 
-        # No custom tool calls — model has produced its final text answer
         if not fn_calls:
             return response.text or ""
 
@@ -88,8 +83,11 @@ def agentic_loop(
             result = fn(**args) if fn else f"Unknown tool: {fc.name}"
 
             if verbose:
-                preview = str(result).replace("\n", " ")[:100]
-                print(f"    -> {preview}{'...' if len(str(result)) > 100 else ''}")
+                result_str = str(result)
+                preview = result_str.replace("\n", " ")[:100]
+                if len(result_str) > 100:
+                    preview += "..."
+                print(f"    -> {preview}")
 
             result_parts.append(
                 types.Part(

@@ -18,6 +18,22 @@
       "data": {
         "foo": "bar"
       }
+    },
+    {
+      "ts": "2026-03-17",
+      "type": "improvement_made",
+      "data": {
+        "request": "how are you a teaching agent and tell me the logic implemented in you to make yo",
+        "attempt": 1
+      }
+    },
+    {
+      "ts": "2026-03-17",
+      "type": "improvement_made",
+      "data": {
+        "request": "how are you a teaching agent and tell me the logic implemented in you to make yo",
+        "attempt": 2
+      }
     }
   ]
 }
